@@ -88,6 +88,10 @@ impl Gfx {
         let mut options = usvg::Options::default();
         if big_text {
             options.fontdb_mut().load_system_fonts();
+            // fontdb's system-font loading has no Android branch; the fonts (including
+            // Noto Sans CJK) live in /system/fonts there.
+            #[cfg(target_os = "android")]
+            options.fontdb_mut().load_fonts_dir("/system/fonts");
         }
         Self { mode, cell, options, big_text, font: font.to_string(), drawn: None, cached: None }
     }
