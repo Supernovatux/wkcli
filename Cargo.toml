@@ -23,3 +23,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"
 ureq = { version = "3.5.1", features = ["json"] }
+
+# Android/Termux: cpal's AAudio backend calls into Java (JNI) for a few lookups. A plain CLI
+# process has no Java context, so those calls panic ("android context was not initialized").
+# vendor/cpal is cpal 0.18.2 with those calls made JNI-free (see vendor/cpal/WKCLI-PATCH.md).
+# Only Android-specific code differs; every other target builds the same as upstream cpal.
+[patch.crates-io]
+cpal = { path = "vendor/cpal" }

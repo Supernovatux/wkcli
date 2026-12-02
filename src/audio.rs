@@ -4,7 +4,24 @@
 use crate::config;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
+use std::sync::Once;
 use std::time::Duration;
+
+const THREAD_NAME: &str = "wkcli-audio";
+
+/// Audio backends can panic instead of returning an error (e.g. cpal on Android outside an
+/// app). The default panic hook would print over the TUI, so stay quiet for this thread only.
+fn silence_audio_thread_panics() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().name() != Some(THREAD_NAME) {
+                previous(info);
+            }
+        }));
+    });
+}
 
 enum Cmd {
     /// Download ahead of time so playback starts instantly.
@@ -53,7 +70,8 @@ fn decode(path: &PathBuf) -> Option<rodio::Decoder<std::io::BufReader<std::fs::F
 impl Audio {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<Cmd>();
-        std::thread::spawn(move || {
+        silence_audio_thread_panics();
+        let worker = move || {
             let config = ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(15)))
                 .http_status_as_error(false)
@@ -71,12 +89,14 @@ impl Audio {
                     Cmd::Play(url) => {
                         let Some(path) = fetch(&agent, &url) else { continue };
                         if sink.is_none() && !device_failed {
-                            match rodio::DeviceSinkBuilder::open_default_sink() {
-                                Ok(mut s) => {
+                            // A backend panic counts as "no device": keep the thread (and
+                            // prefetching) alive and just stay silent.
+                            match std::panic::catch_unwind(rodio::DeviceSinkBuilder::open_default_sink) {
+                                Ok(Ok(mut s)) => {
                                     s.log_on_drop(false);
                                     sink = Some(s);
                                 }
-                                Err(_) => device_failed = true,
+                                Ok(Err(_)) | Err(_) => device_failed = true,
                             }
                         }
                         let (Some(sink), Some(source)) = (&sink, decode(&path)) else { continue };
@@ -88,7 +108,9 @@ impl Audio {
                 }
             }
             drop(player);
-        });
+        };
+        // If the thread can't start, play/prefetch sends just fail silently.
+        let _ = std::thread::Builder::new().name(THREAD_NAME.into()).spawn(worker);
         Self { tx }
     }
 
