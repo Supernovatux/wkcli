@@ -28,11 +28,16 @@ On Linux, audio playback needs the ALSA development headers
 ```
 wkcli login            # store an API token (needs the "reviews:create" permission)
 wkcli                  # do the reviews available now
-wkcli status           # reviews / lessons waiting
+wkcli status           # reviews / lessons waiting, level progress, fastest level-up
 wkcli --dry-run        # real reviews, nothing submitted
 wkcli --demo           # a few built-in items, no account needed
 wkcli --limit 20       # at most 20 items
 ```
+
+`wkcli status` shows times in your local time zone (“in 2h 15m (today 14:00)”) and
+estimates the earliest possible level-up: when 90% of the current level's kanji could reach
+Guru if every lesson is done the moment it unlocks and every review is answered correctly the
+moment it is due. Locked kanji are counted from when their radicals would reach Guru.
 
 During a session: `Enter` submits, `Esc` opens the settings menu (`q` there ends the
 session). After an answer is graded: `Enter` next, `Backspace` retype, `f` item info, `p` replay audio.

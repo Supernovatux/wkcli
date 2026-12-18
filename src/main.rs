@@ -6,7 +6,9 @@ mod demo;
 mod gfx;
 mod kana;
 mod model;
+mod progress;
 mod session;
+mod timefmt;
 mod ui;
 
 use anyhow::{Context, Result, bail};
@@ -89,18 +91,60 @@ fn client(cfg: &mut Config) -> Result<api::Client> {
     }
 }
 
+/// The next batch of reviews after the ones available now: (count, when).
+fn next_reviews(summary: &api::Summary) -> Option<(usize, i64)> {
+    match summary.reviews.iter().skip(1).find(|s| !s.subject_ids.is_empty()) {
+        Some(slot) => Some((slot.subject_ids.len(), timefmt::parse(&slot.available_at)?)),
+        None => Some((0, timefmt::parse(summary.next_reviews_at.as_deref()?)?)),
+    }
+}
+
 fn status(cfg: &mut Config) -> Result<()> {
     let client = client(cfg)?;
     let user = client.user()?;
     let summary = client.summary()?;
     let now_count = |slots: &[api::SummarySlot]| slots.first().map(|s| s.subject_ids.len()).unwrap_or(0);
     println!("{} · level {}", user.username, user.level);
-    println!("Reviews available: {}", now_count(&summary.reviews));
-    println!("Lessons available: {}", now_count(&summary.lessons));
-    if let Some(slot) = summary.reviews.iter().skip(1).find(|s| !s.subject_ids.is_empty()) {
-        println!("Next reviews: {} at {}", slot.subject_ids.len(), slot.available_at);
-    } else if let Some(next) = summary.next_reviews_at {
-        println!("Next reviews at {next}");
+    println!();
+    println!("Reviews available now: {}", now_count(&summary.reviews));
+    match next_reviews(&summary) {
+        Some((0, at)) => println!("Next reviews: {}", timefmt::from_now(at)),
+        Some((n, at)) => {
+            let day: usize = summary.reviews.iter().skip(1).map(|s| s.subject_ids.len()).sum();
+            println!("Next reviews: {n} {} · {day} within 24 hours", timefmt::from_now(at));
+        }
+        None => {}
+    }
+    println!("Lessons available now: {}", now_count(&summary.lessons));
+    println!();
+
+    if user.current_vacation_started_at.is_some() {
+        println!("Vacation mode is on: nothing comes due until it is turned off.");
+        return Ok(());
+    }
+    let level = match client.level_status(user.level) {
+        Ok(level) => level,
+        Err(e) => {
+            eprintln!("Could not estimate the level-up: {e:#}");
+            return Ok(());
+        }
+    };
+    let est = &level.estimate;
+    println!(
+        "Level {} progress: {}/{} kanji passed ({} needed) · {}/{} radicals passed",
+        user.level, est.kanji_passed, est.kanji_total, est.kanji_needed, est.radicals_passed, est.radicals_total
+    );
+    if let Some(since) = level.unlocked_at {
+        println!("Time on this level: {} (since {})", timefmt::duration(timefmt::now() - since), timefmt::clock(since));
+    }
+    if user.level >= 60 {
+        println!("Level 60 is the last level.");
+    } else if let Some(at) = est.level_up_at {
+        println!("Fastest level-up: {}", timefmt::from_now(at));
+        println!("  if every lesson is done as soon as it unlocks and every review is answered correctly as soon as it is due");
+        if user.level >= user.subscription.max_level_granted {
+            println!("  Level {} needs a WaniKani subscription.", user.level + 1);
+        }
     }
     Ok(())
 }
@@ -121,7 +165,12 @@ fn review(cli: &Cli, cfg: &mut Config) -> Result<()> {
         (items, Some(Arc::new(client)))
     };
     if items.is_empty() {
-        println!("No reviews available right now. `wkcli status` shows when the next ones arrive.");
+        let next = api_client.as_ref().and_then(|c| c.summary().ok()).and_then(|s| next_reviews(&s));
+        match next {
+            Some((n, at)) if n > 0 => println!("No reviews available right now. Next: {n} {}.", timefmt::from_now(at)),
+            Some((_, at)) => println!("No reviews available right now. Next ones {}.", timefmt::from_now(at)),
+            None => println!("No reviews available right now. `wkcli status` shows when the next ones arrive."),
+        }
         return Ok(());
     }
     if let Some(limit) = cli.limit {

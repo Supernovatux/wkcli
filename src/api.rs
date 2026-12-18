@@ -1,6 +1,8 @@
 //! WaniKani API v2 client (revision 20170710).
 
 use crate::config;
+use crate::progress::{self, Estimate};
+use crate::timefmt;
 use crate::model::{Kind, Meaning, Pronunciation, Reading, ReviewItem, Subject, Submission};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -135,11 +137,58 @@ pub struct User {
     pub username: String,
     pub level: u32,
     pub subscription: Subscription,
+    pub current_vacation_started_at: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct Subscription {
     pub max_level_granted: u32,
+}
+
+#[derive(Deserialize)]
+struct ProgressAssignment {
+    subject_id: u64,
+    srs_stage: u32,
+    unlocked_at: Option<String>,
+    started_at: Option<String>,
+    passed_at: Option<String>,
+    available_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProgressSubject {
+    spaced_repetition_system_id: u64,
+    #[serde(default)]
+    component_subject_ids: Vec<u64>,
+    hidden_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SrsData {
+    starting_stage_position: u32,
+    passing_stage_position: u32,
+    stages: Vec<SrsStage>,
+}
+
+#[derive(Deserialize)]
+struct SrsStage {
+    position: u32,
+    interval: Option<i64>,
+    interval_unit: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LevelProgression {
+    level: u32,
+    unlocked_at: Option<String>,
+    started_at: Option<String>,
+}
+
+/// Where the user stands on their current level.
+pub struct LevelStatus {
+    /// When the level was unlocked (Unix seconds).
+    pub unlocked_at: Option<i64>,
+    pub estimate: Estimate,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +300,80 @@ impl Client {
 
     pub fn summary(&self) -> Result<Summary> {
         Ok(self.get::<Report<Summary>>(&format!("{BASE}/summary"))?.data)
+    }
+
+    /// Progress on `level` and the earliest possible level-up.
+    pub fn level_status(&self, level: u32) -> Result<LevelStatus> {
+        let srs = self
+            .get_all::<SrsData>(format!("{BASE}/spaced_repetition_systems"))?
+            .into_iter()
+            .map(|r| (r.id, srs_from_api(&r.data)))
+            .collect();
+
+        let subjects: Vec<Resource<ProgressSubject>> =
+            self.get_all(format!("{BASE}/subjects?levels={level}&types=radical,kanji&hidden=false"))?;
+        let mut subjects: HashMap<u64, Resource<ProgressSubject>> =
+            subjects.into_iter().filter(|s| s.data.hidden_at.is_none()).map(|s| (s.id, s)).collect();
+        let level_ids: Vec<u64> = subjects.keys().copied().collect();
+        let mut assignments: HashMap<u64, ProgressAssignment> = self
+            .get_all::<ProgressAssignment>(format!("{BASE}/assignments?levels={level}&subject_types=radical,kanji"))?
+            .into_iter()
+            .map(|a| (a.data.subject_id, a.data))
+            .collect();
+
+        // Components from earlier levels that are not passed yet can still hold kanji back.
+        let mut extra: Vec<u64> = subjects
+            .values()
+            .flat_map(|s| s.data.component_subject_ids.iter().copied())
+            .filter(|id| !subjects.contains_key(id))
+            .collect();
+        extra.sort_unstable();
+        extra.dedup();
+        for chunk in extra.chunks(ID_CHUNK) {
+            let list = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            let pending: Vec<Resource<ProgressAssignment>> =
+                self.get_all(format!("{BASE}/assignments?subject_ids={list}&unlocked=true"))?;
+            let pending: Vec<u64> = pending
+                .into_iter()
+                .filter(|a| a.data.passed_at.is_none())
+                .map(|a| {
+                    let id = a.data.subject_id;
+                    assignments.insert(id, a.data);
+                    id
+                })
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            let list = pending.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            for s in self.get_all::<ProgressSubject>(format!("{BASE}/subjects?ids={list}"))? {
+                subjects.insert(s.id, s);
+            }
+        }
+
+        let items = subjects
+            .into_values()
+            .map(|s| {
+                let state = assignments.get(&s.id).map_or(progress::State::Locked, progress_state);
+                let item = progress::Item {
+                    is_kanji: s.object == "kanji",
+                    state,
+                    srs: s.data.spaced_repetition_system_id,
+                    components: s.data.component_subject_ids,
+                };
+                (s.id, item)
+            })
+            .collect();
+        let estimate = progress::estimate(&items, &srs, &level_ids, timefmt::now());
+
+        let unlocked_at = self
+            .get_all::<LevelProgression>(format!("{BASE}/level_progressions"))?
+            .into_iter()
+            .rev()
+            .find(|p| p.data.level == level)
+            .and_then(|p| p.data.unlocked_at.or(p.data.started_at))
+            .and_then(|t| timefmt::parse(&t));
+        Ok(LevelStatus { unlocked_at, estimate })
     }
 
     /// Submit a review. Returns whether it burned the item.
@@ -378,6 +501,45 @@ impl Client {
             let _ = std::fs::write(path, &bytes);
         }
         Some(bytes)
+    }
+}
+
+fn srs_from_api(d: &SrsData) -> progress::Srs {
+    let len = d.stages.iter().map(|s| s.position as usize + 1).max().unwrap_or(0);
+    let mut intervals = vec![0; len];
+    for st in &d.stages {
+        let n = st.interval.unwrap_or(0);
+        let secs = match st.interval_unit.as_deref() {
+            Some("milliseconds") => n / 1000,
+            Some("minutes") => n * 60,
+            Some("hours") => n * 3600,
+            Some("days") => n * 86_400,
+            Some("weeks") => n * 604_800,
+            _ => n,
+        };
+        intervals[st.position as usize] = secs;
+    }
+    progress::Srs {
+        starting_stage: d.starting_stage_position,
+        passing_stage: d.passing_stage_position,
+        intervals,
+    }
+}
+
+fn progress_state(a: &ProgressAssignment) -> progress::State {
+    use progress::State;
+    if a.passed_at.is_some() {
+        State::Passed
+    } else if a.unlocked_at.is_none() {
+        State::Locked
+    } else if a.started_at.is_none() {
+        State::Lesson
+    } else {
+        match a.available_at.as_deref().and_then(timefmt::parse) {
+            Some(available_at) => State::Review { stage: a.srs_stage, available_at },
+            // Started but never due again: burned.
+            None => State::Passed,
+        }
     }
 }
 
